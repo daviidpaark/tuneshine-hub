@@ -14,7 +14,7 @@ pillow==13.0.0
 pydantic==2.14.3
 pydantic-settings==2.15.0
 pydantic_core==2.50.4
-python-dotenv==1.2.3
+python-dotenv==1.2.4
 python-multipart==0.0.33
 PyYAML==6.0.3
 starlette==1.6.0
