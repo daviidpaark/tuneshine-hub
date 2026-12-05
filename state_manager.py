@@ -13,6 +13,7 @@ DEVICE_METADATA_KEYS = ("trackName", "artistName", "albumName", "serviceName", "
 # Client id used when a caller does not identify itself (older clients share this slot)
 DEFAULT_CLIENT = "default"
 MAX_CLIENTS = 8
+WEBP_CACHE_LIMIT = 16
 
 
 def device_metadata(metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -48,6 +49,7 @@ class HubStateManager:
 
         # One slot per external client (Windows companion, Navidrome, Plex), ordered by last start
         self.clients: Dict[str, Dict[str, Any]] = {}
+        self._webp_cache: Dict[str, bytes] = {}
 
         self.spotify_state: Dict[str, Any] = _empty_state()
 
@@ -65,12 +67,31 @@ class HubStateManager:
 
     def _prune_clients(self, keep: str):
         """Bounds the client table, since client ids come from request parameters."""
+        protected = (self.active_client, keep)
         for client in list(self.clients):
             if len(self.clients) <= MAX_CLIENTS:
                 break
-            if not self.clients[client]["is_playing"] and client not in (self.active_client, keep):
+            if not self.clients[client]["is_playing"] and client not in protected:
                 self._cancel_heartbeat_watchdog(client)
                 del self.clients[client]
+        for client in list(self.clients):
+            if len(self.clients) <= MAX_CLIENTS:
+                break
+            if client not in protected:
+                self._cancel_heartbeat_watchdog(client)
+                del self.clients[client]
+
+    async def _to_webp(self, raw_image_data: bytes) -> bytes:
+        key = compute_image_hash(raw_image_data)
+        cached = self._webp_cache.pop(key, None)
+        if cached is not None:
+            self._webp_cache[key] = cached
+            return cached
+        webp_data = await asyncio.to_thread(process_image_to_webp, raw_image_data)
+        if len(self._webp_cache) >= WEBP_CACHE_LIMIT:
+            del self._webp_cache[next(iter(self._webp_cache))]
+        self._webp_cache[key] = webp_data
+        return webp_data
 
     def is_spotify_track_playing(self, track_id: str) -> bool:
         return self.spotify_state["is_playing"] and self.spotify_state["track_id"] == track_id
@@ -119,7 +140,7 @@ class HubStateManager:
         """Called when an external client (Windows companion, Navidrome, Plex) starts playing a track."""
         async with self._lock:
             try:
-                webp_data = await asyncio.to_thread(process_image_to_webp, raw_image_data)
+                webp_data = await self._to_webp(raw_image_data)
             except Exception as e:
                 # Leave any pending clear of the previous owner in place
                 logger.error(f"Failed to convert external image to WebP: {e}")
@@ -207,7 +228,7 @@ class HubStateManager:
                 return
 
             try:
-                webp_data = await asyncio.to_thread(process_image_to_webp, raw_image_data)
+                webp_data = await self._to_webp(raw_image_data)
             except Exception as e:
                 logger.error(f"Failed to convert Spotify artwork to WebP: {e}")
                 return
