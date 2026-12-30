@@ -6,6 +6,10 @@ updates:
       interval: monthly
     commit-message:
       prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
   - package-ecosystem: pip
     directory: /
     schedule:
@@ -13,6 +17,19 @@ updates:
     commit-message:
       prefix: deps
     groups:
-      pydantic:
+      # 0.x releases can break in a minor bump, so auto-merge leaves this group for review
+      zero-version:
         patterns:
-          - "pydantic*"
+          - "annotated-doc"
+          - "annotated-types"
+          - "colorama"
+          - "fastapi"
+          - "h11"
+          - "httptools"
+          - "httpx"
+          - "python-multipart"
+          - "typing-inspection"
+          - "uvicorn"
+      stable:
+        patterns: ["*"]
+        update-types: [minor, patch]

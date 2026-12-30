@@ -1,0 +1,38 @@
+name: Dependabot auto-merge
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    name: Merge patch and minor updates
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    env:
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Read update details
+        id: meta
+        uses: dependabot/fetch-metadata@v3
+
+      - name: Look for packages still on 0.x
+        id: zero
+        run: |
+          gh pr diff "$PR_URL" > pr.diff
+          if grep -Eq '^-[^-].*([=<>~]=| v)0\.' pr.diff; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "Updates a 0.x package, left for review"
+          fi
+
+      - name: Merge once the required checks pass
+        if: >-
+          steps.zero.outputs.found != 'true' &&
+          contains(fromJSON('["version-update:semver-patch", "version-update:semver-minor"]'), steps.meta.outputs.update-type)
+        run: gh pr merge --auto --squash "$PR_URL"
