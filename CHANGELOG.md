@@ -5,6 +5,13 @@ All notable changes to the `tuneshine-hub` central service will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.14] - 2026-12-29
+
+### Fixed
+- Artwork that fails to reach the display is sent again until it arrives, instead of leaving the old cover up until the next track. The wait grows from 15 seconds to 5 minutes while the display stays unreachable.
+- A clear that fails is retried the same way, so a stopped track no longer stays on the display.
+- `POST /image` answers 400 for an image that can't be read, instead of reporting success.
+
 ## [0.2.13] - 2026-12-05
 
 ### Fixed

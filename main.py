@@ -205,7 +205,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Tuneshine Hub",
     description="Central coordination service for Tuneshine ecosystem",
-    version="0.2.13",
+    version="0.2.14",
     lifespan=lifespan,
 )
 app.add_middleware(BodyLimitMiddleware, max_bytes=MAX_REQUEST_BYTES)
@@ -237,7 +237,8 @@ async def post_image(
         if not isinstance(parsed_meta, dict):
             parsed_meta = {}
 
-    await state_mgr.on_external_playing(raw_image, parsed_meta, client=source or DEFAULT_CLIENT)
+    if not await state_mgr.on_external_playing(raw_image, parsed_meta, client=source or DEFAULT_CLIENT):
+        return JSONResponse(status_code=400, content={"error": "Image could not be read"})
     return Response(status_code=status.HTTP_200_OK)
 
 
@@ -298,7 +299,8 @@ async def plex_webhook(
             logger.warning("Plex webhook: No artwork found in webhook attachment or PMS")
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "no artwork available"})
 
-        await state_mgr.on_external_playing(raw_image, meta, client=PLEX_CLIENT)
+        if not await state_mgr.on_external_playing(raw_image, meta, client=PLEX_CLIENT):
+            return JSONResponse(status_code=200, content={"status": "ignored", "reason": "unreadable artwork"})
         return JSONResponse(status_code=200, content={"status": "playing", "metadata": meta})
 
     elif event in ("media.pause", "media.stop"):

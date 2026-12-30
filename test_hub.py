@@ -139,6 +139,72 @@ class TestTuneshinePush(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.mgr.last_pushed_metadata)
 
 
+class TestDeviceRetry(unittest.IsolatedAsyncioTestCase):
+    """The device misses updates while it is unreachable and must catch up afterwards."""
+
+    async def asyncSetUp(self):
+        delay = patch("state_manager.RETRY_SECONDS", 0.05)
+        delay.start()
+        self.addCleanup(delay.stop)
+        self.mgr = HubStateManager("192.168.1.100", clear_delay=0.0)
+        self.ok = MagicMock(status_code=200, text="")
+        self.down = httpx.ConnectError("down")
+
+    async def asyncTearDown(self):
+        await self.mgr.close()
+
+    @staticmethod
+    def _png(color=(1, 2, 3)):
+        buf = io.BytesIO()
+        Image.new("RGB", (50, 50), color=color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _device(self, method, *results):
+        return patch.object(self.mgr._http, method, new=AsyncMock(side_effect=list(results)))
+
+    async def _settled(self):
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if self.mgr._retry_task is None:
+                return
+        self.fail("the device never caught up")
+
+    async def test_failed_upload_is_retried_for_the_same_spotify_track(self):
+        with self._device("post", self.down, MagicMock(status_code=503, text=""), self.ok) as post:
+            await self.mgr.on_spotify_playing("sp1", self._png(), {"trackName": "Song"})
+            await self._settled()
+        self.assertEqual(post.await_count, 3)
+        self.assertEqual(self.mgr.last_pushed_metadata, {"trackName": "Song"})
+
+    async def test_failed_clear_is_retried(self):
+        with self._device("post", self.ok), self._device("delete", self.down, self.ok) as delete:
+            await self.mgr.on_external_playing(self._png(), {"trackName": "Song"})
+            await self.mgr.on_external_stopped()
+            await self._settled()
+        self.assertEqual(delete.await_count, 2)
+        self.assertIsNone(self.mgr.last_uploaded_hash)
+
+    async def test_retry_sends_what_plays_now(self):
+        with self._device("post", self.ok, self.ok) as post, self._device("delete", self.down) as delete:
+            await self.mgr.on_external_playing(self._png(), {"trackName": "Old"})
+            await self.mgr.on_external_stopped()
+            await self.mgr.on_external_playing(self._png(), {"trackName": "New"})
+            await asyncio.sleep(0.2)
+        delete.assert_awaited_once()
+        self.assertEqual(post.await_count, 2)
+        # The clear may have reached the device, so the same cover is uploaded in full again
+        self.assertIn("files", post.await_args.kwargs)
+
+    async def test_retry_waits_longer_while_the_device_stays_away(self):
+        self.mgr._retry_delay = 200.0
+        with self._device("post", self.down, self.ok):
+            await self.mgr.on_external_playing(self._png(), {"trackName": "One"})
+            self.assertEqual(self.mgr._retry_delay, 300.0)
+            await self.mgr.on_external_playing(self._png(), {"trackName": "Two"})
+        self.assertEqual(self.mgr._retry_delay, 0.05)
+        self.assertIsNone(self.mgr._retry_task)
+
+
 class TestPerClientSlots(unittest.IsolatedAsyncioTestCase):
     """Each external client (Windows, Navidrome, Plex) has its own playback slot."""
 
@@ -647,6 +713,10 @@ class TestFastAPIEndpoints(unittest.TestCase):
             )
             self.assertEqual(resp.status_code, 200, metadata)
         self.client.delete("/image")
+
+    def test_post_image_refuses_an_unreadable_image(self):
+        resp = self.client.post("/image", files={"image": ("cover.png", b"not an image", "image/png")})
+        self.assertEqual(resp.status_code, 400)
 
     def test_post_image_and_delete_endpoints(self):
         img = Image.new("RGB", (50, 50), color=(255, 255, 0))

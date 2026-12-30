@@ -14,6 +14,9 @@ DEVICE_METADATA_KEYS = ("trackName", "artistName", "albumName", "serviceName", "
 DEFAULT_CLIENT = "default"
 MAX_CLIENTS = 8
 WEBP_CACHE_LIMIT = 16
+# Wait after the device misses an update, doubling up to the maximum while it stays unreachable
+RETRY_SECONDS = 15.0
+MAX_RETRY_SECONDS = 300.0
 
 
 def device_metadata(metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -46,6 +49,8 @@ class HubStateManager:
         self.last_pushed_metadata: Optional[Dict[str, Any]] = None
         self._pending_clear_task: Optional[asyncio.Task] = None
         self._watchdogs: Dict[str, asyncio.Task] = {}
+        self._retry_task: Optional[asyncio.Task] = None
+        self._retry_delay = RETRY_SECONDS
 
         # One slot per external client (Windows companion, Navidrome, Plex), ordered by last start
         self.clients: Dict[str, Dict[str, Any]] = {}
@@ -136,15 +141,15 @@ class HubStateManager:
                 return True
             return False
 
-    async def on_external_playing(self, raw_image_data: bytes, metadata: Dict[str, Any], client: str = DEFAULT_CLIENT):
-        """Called when an external client (Windows companion, Navidrome, Plex) starts playing a track."""
+    async def on_external_playing(self, raw_image_data: bytes, metadata: Dict[str, Any], client: str = DEFAULT_CLIENT) -> bool:
+        """Called when an external client (Windows companion, Navidrome, Plex) starts a track. False when its image is unreadable."""
         async with self._lock:
             try:
                 webp_data = await self._to_webp(raw_image_data)
             except Exception as e:
                 # Leave any pending clear of the previous owner in place
                 logger.error(f"Failed to convert external image to WebP: {e}")
-                return
+                return False
 
             self._cancel_pending_clear()
             self._arm_heartbeat_watchdog(client, heartbeat=bool(metadata.get("heartbeat")))
@@ -164,7 +169,8 @@ class HubStateManager:
             # Latest-event wins among external clients
             self.active_source = "external"
             self.active_client = client
-            await self._push_to_tuneshine(webp_data, metadata)
+            await self._show(webp_data, metadata)
+            return True
 
     async def on_external_stopped(self, client: str = DEFAULT_CLIENT):
         """Called when an external client pauses or stops playback."""
@@ -202,7 +208,7 @@ class HubStateManager:
         if other:
             logger.info(f"Client '{client}' stopped, reverting to active client '{other}'")
             self.active_client = other
-            await self._push_to_tuneshine(
+            await self._show(
                 self.clients[other]["webp_data"],
                 self.clients[other]["metadata"],
                 force=True,
@@ -211,7 +217,7 @@ class HubStateManager:
             logger.info("External playback stopped, reverting to active Spotify session")
             self.active_source = "spotify"
             self.active_client = None
-            await self._push_to_tuneshine(
+            await self._show(
                 self.spotify_state["webp_data"],
                 self.spotify_state["metadata"],
                 force=True,
@@ -219,7 +225,7 @@ class HubStateManager:
         else:
             self.active_source = None
             self.active_client = None
-            await self._clear_tuneshine()
+            await self._blank()
 
     async def on_spotify_playing(self, track_id: str, raw_image_data: bytes, metadata: Dict[str, Any]):
         """Called when Spotify playback is active with a track."""
@@ -250,7 +256,7 @@ class HubStateManager:
             self._cancel_pending_clear()
             self.active_source = "spotify"
             self.active_client = None
-            await self._push_to_tuneshine(webp_data, metadata)
+            await self._show(webp_data, metadata)
 
     async def on_spotify_stopped(self):
         """Called when Spotify playback is paused or stopped."""
@@ -285,19 +291,51 @@ class HubStateManager:
             logger.info(f"Spotify stopped, reverting to active client '{other}'")
             self.active_source = "external"
             self.active_client = other
-            await self._push_to_tuneshine(
+            await self._show(
                 self.clients[other]["webp_data"],
                 self.clients[other]["metadata"],
                 force=True,
             )
         else:
             self.active_source = None
-            await self._clear_tuneshine()
+            await self._blank()
 
-    async def _push_to_tuneshine(self, webp_data: bytes, metadata: Dict[str, Any], force: bool = False):
+    def _cancel_retry(self):
+        task, self._retry_task = self._retry_task, None
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _settle(self, delivered: bool):
+        """Tracks whether the device took the last update, and schedules another attempt when it didn't."""
+        self._cancel_retry()
+        if delivered:
+            self._retry_delay = RETRY_SECONDS
+            return
+        self._retry_task = asyncio.create_task(self._retry_display(self._retry_delay))
+        self._retry_delay = min(self._retry_delay * 2, MAX_RETRY_SECONDS)
+
+    async def _show(self, webp_data: bytes, metadata: Dict[str, Any], force: bool = False):
+        self._settle(await self._push_to_tuneshine(webp_data, metadata, force=force))
+
+    async def _blank(self):
+        self._settle(await self._clear_tuneshine())
+
+    async def _retry_display(self, delay: float):
+        """Brings the device back in line with whatever should be on it by now."""
+        await asyncio.sleep(delay)
+        async with self._lock:
+            if self.active_source is None:
+                await self._blank()
+                return
+            state = self.spotify_state if self.active_source == "spotify" else self.clients.get(self.active_client)
+            # A stopped owner is about to be resolved by its pending clear, which updates the device itself
+            if state and state["is_playing"]:
+                await self._show(state["webp_data"], state["metadata"], force=True)
+
+    async def _push_to_tuneshine(self, webp_data: bytes, metadata: Dict[str, Any], force: bool = False) -> bool:
         if not self.is_configured:
             logger.warning("TUNESHINE_HOST not set; skipping upload")
-            return
+            return True
 
         meta = device_metadata(metadata)
         img_hash = compute_image_hash(webp_data)
@@ -306,12 +344,11 @@ class HubStateManager:
                 # Same artwork (e.g. next track on the same album): update metadata without re-uploading,
                 # unless the device has switched to its cloud image, which a metadata-only update doesn't undo
                 if await self._device_shows_local_image():
-                    await self._push_metadata_only(webp_data, meta, img_hash)
-                else:
-                    await self._upload_image(webp_data, meta, img_hash)
-            return
+                    return await self._push_metadata_only(webp_data, meta, img_hash)
+                return await self._upload_image(webp_data, meta, img_hash)
+            return True
 
-        await self._upload_image(webp_data, meta, img_hash)
+        return await self._upload_image(webp_data, meta, img_hash)
 
     @staticmethod
     def _describe(meta: Dict[str, Any]) -> str:
@@ -329,7 +366,12 @@ class HubStateManager:
             logger.error(f"Error reading Tuneshine state ({url}): {e}")
         return False
 
-    async def _upload_image(self, webp_data: bytes, meta: Dict[str, Any], img_hash: str):
+    def _forget_device_state(self):
+        """After a failed request the device may or may not have applied it, so the next push is a full upload."""
+        self.last_uploaded_hash = None
+        self.last_pushed_metadata = None
+
+    async def _upload_image(self, webp_data: bytes, meta: Dict[str, Any], img_hash: str) -> bool:
         url = f"http://{self.tuneshine_host}/image"
         files = {
             "image": ("cover.webp", webp_data, "image/webp"),
@@ -343,44 +385,50 @@ class HubStateManager:
                 self.last_uploaded_hash = img_hash
                 self.last_pushed_metadata = meta
                 logger.info(f"Pushed to Tuneshine {self._describe(meta)}")
-            else:
-                logger.warning(f"POST /image to Tuneshine returned {resp.status_code}: {resp.text}")
+                return True
+            logger.warning(f"POST /image to Tuneshine returned {resp.status_code}: {resp.text}")
         except Exception as e:
             logger.error(f"Error posting image to Tuneshine ({url}): {e}")
+        self._forget_device_state()
+        return False
 
-    async def _push_metadata_only(self, webp_data: bytes, meta: Dict[str, Any], img_hash: str):
+    async def _push_metadata_only(self, webp_data: bytes, meta: Dict[str, Any], img_hash: str) -> bool:
         url = f"http://{self.tuneshine_host}/image"
         try:
             resp = await self._http.post(url, json=meta)
             if 200 <= resp.status_code < 300:
                 self.last_pushed_metadata = meta
                 logger.info(f"Updated Tuneshine metadata {self._describe(meta)}")
-            elif resp.status_code == 409:
+                return True
+            if resp.status_code == 409:
                 # Older firmware rejects metadata-only updates when it holds no local image
-                await self._upload_image(webp_data, meta, img_hash)
-            else:
-                logger.warning(f"Metadata-only POST /image returned {resp.status_code}: {resp.text}")
+                return await self._upload_image(webp_data, meta, img_hash)
+            logger.warning(f"Metadata-only POST /image returned {resp.status_code}: {resp.text}")
         except Exception as e:
             logger.error(f"Error posting metadata to Tuneshine ({url}): {e}")
+        self._forget_device_state()
+        return False
 
-    async def _clear_tuneshine(self):
+    async def _clear_tuneshine(self) -> bool:
         if not self.is_configured:
-            return
+            return True
 
         url = f"http://{self.tuneshine_host}/image"
         try:
             resp = await self._http.delete(url)
+            self._forget_device_state()
             if 200 <= resp.status_code < 300:
-                self.last_uploaded_hash = None
-                self.last_pushed_metadata = None
                 logger.info("Cleared Tuneshine display")
-            else:
-                logger.warning(f"DELETE /image returned {resp.status_code}: {resp.text}")
+                return True
+            logger.warning(f"DELETE /image returned {resp.status_code}: {resp.text}")
         except Exception as e:
+            self._forget_device_state()
             logger.error(f"Error sending DELETE to Tuneshine ({url}): {e}")
+        return False
 
     async def close(self):
         self._cancel_pending_clear()
+        self._cancel_retry()
         for client in list(self._watchdogs):
             self._cancel_heartbeat_watchdog(client)
         await self._http.aclose()
